@@ -1,116 +1,239 @@
 """
 collect_data.py — Collect r/soccer posts and comments for TakeMeter labeling.
 
-Uses Reddit's public JSON API (no authentication required).
-Targets three label types: analysis, hot_take, reaction.
+Uses old.reddit.com (server-rendered HTML, no API key required).
+Strategy:
+  - Paginate top/hot/controversial listing pages → find match threads & self-posts
+  - Visit match thread comment pages → reaction candidates
+  - Visit self-post pages → analysis and hot_take candidates
+  - Collect post titles from controversial listing → more hot_take candidates
 
 Output: data/raw_posts.csv with columns:
   text, source, url, label (empty), notes (empty)
 
 Usage:
-  python scripts/collect_data.py
-
-Rate-limits to ~1 request/second to stay within Reddit's unauthenticated limits.
+  python3 scripts/collect_data.py
 """
 
 import csv
-import time
-import requests
 import os
 import sys
+import time
+import re
 
-HEADERS = {
-    "User-Agent": "TakeMeter/1.0 academic-research-classifier (non-commercial)"
-}
+import requests
+from bs4 import BeautifulSoup
+
+BASE = "https://old.reddit.com"
 OUTPUT_PATH = os.path.join(os.path.dirname(__file__), "..", "data", "raw_posts.csv")
 
-MIN_LEN = 40     # chars — skip one-word reactions and link-only posts
-MAX_LEN = 600    # chars — keep examples short enough for a classifier
+MIN_LEN = 50
+MAX_LEN = 600
+
+SESSION = requests.Session()
+SESSION.headers.update({
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/120.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.5",
+})
 
 
-def reddit_get(url, params=None):
-    """GET a Reddit JSON endpoint, return parsed JSON, sleep 1s."""
-    time.sleep(1.0)
-    resp = requests.get(url, headers=HEADERS, params=params, timeout=15)
-    resp.raise_for_status()
-    return resp.json()
+def get(url, params=None, delay=2.0):
+    time.sleep(delay)
+    try:
+        r = SESSION.get(url, params=params, timeout=15)
+        r.raise_for_status()
+        return BeautifulSoup(r.text, "html.parser")
+    except Exception as e:
+        print(f"  Warning: GET {url} failed: {e}")
+        return None
 
 
-def extract_posts(listing_json):
-    """Pull post selftext + title from a /r/soccer listing JSON response."""
+def keep(text):
+    if not text:
+        return False
+    t = text.strip()
+    if len(t) < MIN_LEN or len(t) > MAX_LEN:
+        return False
+    if t in ("[deleted]", "[removed]"):
+        return False
+    if t.startswith("http"):
+        return False
+    # skip bot comments
+    if "I am a bot" in t or "automoderator" in t.lower():
+        return False
+    return True
+
+
+# ── Listing page helpers ────────────────────────────────────────────────────
+
+def parse_listing(soup):
+    """Extract post info from a listing page (hot/top/controversial)."""
     posts = []
-    for child in listing_json["data"]["children"]:
-        d = child["data"]
-        # Use selftext if available, otherwise just the title
-        text = d.get("selftext", "").strip()
-        title = d.get("title", "").strip()
-        url = "https://reddit.com" + d.get("permalink", "")
+    for thing in soup.select("div.thing[data-fullname^='t3_']"):
+        classes = thing.get("class", [])
+        title_a = thing.find("a", class_="title")
+        permalink = thing.get("data-permalink", "")
+        if not title_a or not permalink:
+            continue
 
-        if text and len(text) >= MIN_LEN and len(text) <= MAX_LEN:
-            posts.append({"text": text, "source": "post_body", "url": url})
-        elif title and len(title) >= MIN_LEN and not text:
-            # Title-only posts that are long enough — often hot_takes
-            posts.append({"text": title, "source": "post_title", "url": url})
+        title = title_a.get_text(strip=True)
+        is_self = "self" in classes
+        is_match_thread = bool(re.search(r"match\s*thread", title, re.IGNORECASE))
+
+        posts.append({
+            "title":    title,
+            "url":      BASE + permalink,
+            "permalink": permalink,
+            "is_self":  is_self,
+            "is_match_thread": is_match_thread,
+        })
     return posts
 
 
-def fetch_search(query, sort="top", time_filter="year", limit=100):
-    """Search r/soccer for posts matching a query."""
-    url = "https://www.reddit.com/r/soccer/search.json"
-    params = {
-        "q": query,
-        "restrict_sr": "1",
-        "sort": sort,
-        "t": time_filter,
-        "limit": limit,
-    }
-    data = reddit_get(url, params)
-    return extract_posts(data)
+def paginate_listing(sort, time_filter=None, max_pages=8):
+    """Paginate a r/soccer listing and return all post metadata."""
+    url = f"{BASE}/r/soccer/{sort}/"
+    params = {}
+    if time_filter:
+        params["t"] = time_filter
+
+    all_posts = []
+    for page in range(max_pages):
+        soup = get(url, params)
+        if soup is None:
+            break
+
+        posts = parse_listing(soup)
+        all_posts.extend(posts)
+        print(f"    page {page + 1}: {len(posts)} posts  (total so far: {len(all_posts)})")
+
+        # Follow pagination
+        next_btn = soup.select_one("span.next-button a")
+        if not next_btn:
+            break
+        next_url = next_btn.get("href", "")
+        # Parse new params from next URL
+        if "after=" in next_url:
+            params["after"] = next_url.split("after=")[1].split("&")[0]
+            if "count=" in next_url:
+                params["count"] = next_url.split("count=")[1].split("&")[0]
+        else:
+            break
+
+    return all_posts
 
 
-def fetch_listing(sort="hot", limit=100, after=None):
-    """Fetch posts from r/soccer sorted feed."""
-    url = f"https://www.reddit.com/r/soccer/{sort}.json"
-    params = {"limit": limit}
-    if after:
-        params["after"] = after
-    data = reddit_get(url, params)
-    return extract_posts(data), data["data"].get("after")
+# ── Content extraction helpers ──────────────────────────────────────────────
 
-
-def fetch_post_comments(post_url, limit=50):
-    """Fetch top-level comments from a post URL."""
-    comments = []
-    # Convert permalink to JSON endpoint
-    json_url = f"https://www.reddit.com{post_url}.json"
-    try:
-        data = reddit_get(json_url, params={"limit": limit, "sort": "top"})
-    except Exception as e:
-        print(f"  Warning: could not fetch comments for {post_url}: {e}")
-        return []
-
-    if len(data) < 2:
-        return []
-
-    for child in data[1]["data"]["children"]:
-        if child.get("kind") != "t1":  # skip non-comment items
+def extract_comments(soup, limit=30):
+    """Extract top-level comment text from a post page."""
+    texts = []
+    for thing in soup.select("div.thing.comment"):
+        # Only top-level (no parent class containing 'child')
+        body = thing.select_one("div.usertext-body div.md")
+        if not body:
             continue
-        body = child["data"].get("body", "").strip()
-        if (
-            MIN_LEN <= len(body) <= MAX_LEN
-            and body not in ("[deleted]", "[removed]")
-        ):
-            url = "https://reddit.com" + child["data"].get("permalink", "")
-            comments.append({"text": body, "source": "comment", "url": url})
-    return comments
+        text = body.get_text(separator=" ", strip=True)
+        if keep(text):
+            texts.append(text)
+        if len(texts) >= limit:
+            break
+    return texts
 
+
+def extract_selftext(soup):
+    """Extract a self-post's body text from a post page."""
+    # The first usertext-body on a post page is the post itself
+    body = soup.select_one("div.usertext-body div.md")
+    if not body:
+        return None
+    text = body.get_text(separator=" ", strip=True)
+    return text if keep(text) else None
+
+
+# ── Collection phases ───────────────────────────────────────────────────────
+
+def phase_listings(records, all_posts):
+    """
+    From listing metadata:
+      - Post title as text if it's not a match thread and title is substantive
+      - Collect match thread URLs and self-post URLs for deeper mining
+    """
+    match_thread_urls = []
+    selfpost_urls = []
+
+    for p in all_posts:
+        title = p["title"].strip()
+
+        if p["is_match_thread"]:
+            match_thread_urls.append(p)
+        elif p["is_self"]:
+            selfpost_urls.append(p)
+        else:
+            # Link post with an opinionated-looking title → potential hot_take
+            if keep(title):
+                records.append({"text": title, "source": "post_title", "url": p["url"]})
+
+    return match_thread_urls, selfpost_urls
+
+
+def phase_match_threads(records, match_thread_urls, limit_per_thread=25, max_threads=20):
+    """Visit match thread pages and collect comments (reaction candidates)."""
+    print(f"  Visiting {min(len(match_thread_urls), max_threads)} match threads...")
+    for p in match_thread_urls[:max_threads]:
+        soup = get(p["url"])
+        if soup is None:
+            continue
+        comments = extract_comments(soup, limit=limit_per_thread)
+        for text in comments:
+            records.append({"text": text, "source": "match_thread_comment", "url": p["url"]})
+        print(f"    {p['title'][:60]} → {len(comments)} comments")
+
+
+def phase_selfposts(records, selfpost_urls, max_posts=40):
+    """Visit self-post pages, collect selftext and comments."""
+    print(f"  Visiting {min(len(selfpost_urls), max_posts)} self-posts...")
+    for p in selfpost_urls[:max_posts]:
+        soup = get(p["url"])
+        if soup is None:
+            continue
+
+        # Self-text
+        selftext = extract_selftext(soup)
+        if selftext:
+            records.append({"text": selftext, "source": "selfpost_body", "url": p["url"]})
+
+        # Top comments from opinion/discussion self-posts
+        comments = extract_comments(soup, limit=15)
+        for text in comments:
+            records.append({"text": text, "source": "selfpost_comment", "url": p["url"]})
+
+        print(f"    {p['title'][:60]} → selftext={'yes' if selftext else 'no'}, {len(comments)} comments")
+
+
+def phase_direct_thread(records, thread_url, label_hint, limit=40):
+    """Collect comments from a specific known thread."""
+    soup = get(thread_url)
+    if soup is None:
+        return
+    comments = extract_comments(soup, limit=limit)
+    for text in comments:
+        records.append({"text": text, "source": f"direct_thread_{label_hint}", "url": thread_url})
+    print(f"  Direct thread: {len(comments)} comments from {thread_url[:60]}")
+
+
+# ── Dedup & save ────────────────────────────────────────────────────────────
 
 def deduplicate(records):
-    """Remove exact-text duplicates."""
     seen = set()
     out = []
     for r in records:
-        key = r["text"].strip().lower()
+        key = r["text"].strip().lower()[:200]
         if key not in seen:
             seen.add(key)
             out.append(r)
@@ -125,155 +248,103 @@ def write_csv(records, path):
         )
         writer.writeheader()
         for r in records:
-            writer.writerow(
-                {"text": r["text"], "source": r["source"], "url": r["url"],
-                 "label": "", "notes": ""}
-            )
+            writer.writerow({
+                "text": r["text"], "source": r["source"], "url": r["url"],
+                "label": "", "notes": "",
+            })
 
 
-# ── Collection strategies per label type ─────────────────────────────────────
-
-def collect_reaction_candidates():
-    """
-    Reactions live in match thread comments.
-    Search for 'match thread' posts and pull their top comments.
-    """
-    print("\n[1/3] Collecting REACTION candidates (match thread comments)...")
-    candidates = []
-
-    # Search for match thread posts
-    search_results = fetch_search("match thread", sort="top", time_filter="year", limit=25)
-    print(f"  Found {len(search_results)} match-thread posts to mine for comments")
-
-    # Fetch top comments from each match thread
-    comment_targets = []
-    url = "https://www.reddit.com/r/soccer/search.json"
-    params = {"q": "match thread", "restrict_sr": "1", "sort": "top", "t": "year", "limit": 25}
-    try:
-        data = reddit_get(url, params)
-        for child in data["data"]["children"]:
-            permalink = child["data"].get("permalink", "")
-            if permalink:
-                comment_targets.append(permalink)
-    except Exception as e:
-        print(f"  Warning fetching match thread list: {e}")
-
-    for permalink in comment_targets[:15]:  # cap at 15 threads to limit requests
-        comments = fetch_post_comments(permalink, limit=30)
-        candidates.extend(comments)
-        print(f"  +{len(comments)} comments from {permalink[:60]}")
-
-    # Also get comments from "final whistle" / result posts
-    for query in ["final whistle", "full time", "FT result", "we won", "we lost"]:
-        posts = fetch_search(query, sort="top", time_filter="year", limit=15)
-        # Take the titles — they're often pure reactions
-        candidates.extend(posts)
-
-    return candidates
-
-
-def collect_hot_take_candidates():
-    """
-    Hot takes appear in opinion/discussion posts and opinionated comments.
-    """
-    print("\n[2/3] Collecting HOT TAKE candidates...")
-    candidates = []
-
-    queries = [
-        "unpopular opinion",
-        "change my mind",
-        "controversial take",
-        "fight me",
-        "overrated",
-        "underrated",
-        "most overrated player",
-        "will never win",
-        "is the best ever",
-        "is not that good",
-        "worst manager",
-        "best league in the world",
-        "is finished",
-    ]
-
-    for query in queries:
-        posts = fetch_search(query, sort="top", time_filter="year", limit=20)
-        candidates.extend(posts)
-        print(f"  '{query}': {len(posts)} candidates")
-
-    # Also grab hot listing posts — many are opinionated short takes
-    hot_posts, _ = fetch_listing("hot", limit=100)
-    candidates.extend(hot_posts)
-
-    return candidates
-
-
-def collect_analysis_candidates():
-    """
-    Analysis posts use stats, tactics, and structured arguments.
-    """
-    print("\n[3/3] Collecting ANALYSIS candidates...")
-    candidates = []
-
-    queries = [
-        "xG analysis",
-        "tactical breakdown",
-        "statistics show",
-        "data suggests",
-        "pressing metrics",
-        "formation analysis",
-        "PPDA",
-        "touch map",
-        "heat map analysis",
-        "progressive passes",
-        "defensive line",
-        "tactical discussion",
-        "xA analysis",
-        "possession stats",
-        "football tactics",
-    ]
-
-    for query in queries:
-        posts = fetch_search(query, sort="top", time_filter="year", limit=20)
-        candidates.extend(posts)
-        print(f"  '{query}': {len(posts)} candidates")
-
-    return candidates
-
-
-# ── Main ──────────────────────────────────────────────────────────────────────
+# ── Main ────────────────────────────────────────────────────────────────────
 
 def main():
     print("=" * 60)
-    print("TakeMeter — r/soccer data collection")
+    print("TakeMeter — r/soccer data collection (old.reddit.com)")
     print("=" * 60)
     print(f"Output: {os.path.abspath(OUTPUT_PATH)}")
-    print("Min length: {} chars  |  Max length: {} chars".format(MIN_LEN, MAX_LEN))
 
-    all_records = []
+    # Warm up session cookies
+    SESSION.get(f"{BASE}/r/soccer/", timeout=10)
+    time.sleep(1.5)
 
-    try:
-        all_records.extend(collect_reaction_candidates())
-    except Exception as e:
-        print(f"Error in reaction collection: {e}")
+    records = []
+    all_posts_seen = []
 
-    try:
-        all_records.extend(collect_hot_take_candidates())
-    except Exception as e:
-        print(f"Error in hot_take collection: {e}")
+    # ── Phase 1: Paginate listings ─────────────────────────────────────────
+    print("\n[1/4] Paginating listing pages...")
+    for sort, time_filter, pages in [
+        ("top",          "year",  10),   # top posts of the year
+        ("top",          "month",  5),   # top posts of the month (more recent reactions)
+        ("controversial", "year",  6),   # controversial → good hot_take source
+        ("hot",          None,     4),   # current hot posts
+    ]:
+        label = f"{sort}/{time_filter or 'all'}"
+        print(f"  {label}:")
+        posts = paginate_listing(sort, time_filter, max_pages=pages)
+        all_posts_seen.extend(posts)
 
-    try:
-        all_records.extend(collect_analysis_candidates())
-    except Exception as e:
-        print(f"Error in analysis collection: {e}")
+    print(f"  Total posts found in listings: {len(all_posts_seen)}")
 
-    print(f"\nRaw records before dedup: {len(all_records)}")
-    all_records = deduplicate(all_records)
-    print(f"After deduplication: {len(all_records)}")
+    match_threads, self_posts = phase_listings(records, all_posts_seen)
+    print(f"  Match threads identified: {len(match_threads)}")
+    print(f"  Self posts identified:    {len(self_posts)}")
 
-    write_csv(all_records, OUTPUT_PATH)
-    print(f"\nSaved {len(all_records)} records to {OUTPUT_PATH}")
-    print("\nNext step: run scripts/prelabel.py to get Groq-suggested labels,")
-    print("then manually review and correct every label.")
+    # ── Phase 2: Match thread comments (→ reaction) ────────────────────────
+    print("\n[2/4] Extracting match thread comments (REACTION candidates)...")
+    phase_match_threads(records, match_threads, limit_per_thread=25, max_threads=22)
+
+    # ── Phase 3: Self-post bodies + comments (→ analysis + hot_take) ──────
+    print("\n[3/4] Visiting self-posts (ANALYSIS + HOT_TAKE candidates)...")
+    phase_selfposts(records, self_posts, max_posts=35)
+
+    # ── Phase 4: Known discussion threads for deeper analysis/hot_takes ────
+    # The r/soccer Weekly Discussion and Tactical threads have concentrated
+    # analytical and opinionated content. Use these IDs for stable threads.
+    print("\n[4/4] Mining known discussion threads...")
+    known_threads = [
+        # Weekly discussion threads typically have good opinion/analysis mix
+        (f"{BASE}/r/soccer/search/?q=weekly+discussion&restrict_sr=on&sort=top&t=year", "discussion"),
+    ]
+    # Paginate controversial listing comments (good for hot_takes)
+    for p in all_posts_seen:
+        if not p["is_match_thread"] and not p["is_self"]:
+            # Fetch a sample of link-post comment sections for more variety
+            pass  # already covered titles above; don't visit all link pages
+
+    # Also grab the weekly Tactical Analysis threads if accessible
+    tactic_posts = [
+        p for p in self_posts
+        if any(kw in p["title"].lower() for kw in ["tactic", "analysis", "stats", "data", "tactical", "formation"])
+    ]
+    print(f"  Tactic/analysis self-posts to mine: {len(tactic_posts)}")
+    phase_selfposts(records, tactic_posts, max_posts=15)
+
+    opinion_posts = [
+        p for p in self_posts
+        if any(kw in p["title"].lower() for kw in ["unpopular", "opinion", "controversial", "overrated", "underrated", "never", "best", "worst", "change my mind"])
+    ]
+    print(f"  Opinion self-posts to mine: {len(opinion_posts)}")
+    phase_selfposts(records, opinion_posts, max_posts=15)
+
+    # ── Dedup & save ────────────────────────────────────────────────────────
+    print(f"\nRaw records before dedup: {len(records)}")
+    records = deduplicate(records)
+    print(f"After deduplication: {len(records)}")
+
+    # Source breakdown
+    from collections import Counter
+    src_counts = Counter(r["source"] for r in records)
+    print("\nSource breakdown:")
+    for src, count in sorted(src_counts.items(), key=lambda x: -x[1]):
+        print(f"  {src:30s}: {count}")
+
+    write_csv(records, OUTPUT_PATH)
+    print(f"\nSaved {len(records)} records to {OUTPUT_PATH}")
+    print("\nNext steps:")
+    print("  1. export GROQ_API_KEY=your_key")
+    print("  2. python3 scripts/prelabel.py")
+    print("  3. Open data/prelabeled_posts.csv, review every label, correct mistakes")
+    print("  4. Save as data/soccer_labeled.csv when satisfied")
+    print("  5. python3 scripts/check_balance.py data/soccer_labeled.csv")
 
 
 if __name__ == "__main__":
