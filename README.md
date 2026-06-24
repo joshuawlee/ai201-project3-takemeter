@@ -232,7 +232,7 @@ To close this gap, I would need: (1) more training examples per class, particula
 
 ## Demo Video
 
-*[Link to demo video — to be added]*
+[Watch the TakeMeter demo on Google Drive](https://drive.google.com/file/d/1QOMIA3TOKV5N-n3Cn9TngKU1qtSpdFSJ/view?usp=sharing)
 
 ---
 
